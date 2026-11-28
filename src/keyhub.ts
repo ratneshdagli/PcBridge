@@ -55,17 +55,23 @@ const readRemote = (): Remote => { try { return JSON.parse(fs.readFileSync(remot
 function writeRemote(r: Remote) { fs.mkdirSync(keygwDir(), { recursive: true }); fs.writeFileSync(remoteFile(), JSON.stringify(r, null, 2)); spawnSync('icacls', [remoteFile(), '/inheritance:r', '/grant:r', `${process.env.USERNAME}:(R,W)`], { windowsHide: true }); }
 const newToken = () => 'pcb_' + crypto.randomBytes(24).toString('hex');
 const tsExe = () => { const p = 'C:\\Program Files\\Tailscale\\tailscale.exe'; return fs.existsSync(p) ? p : 'tailscale'; };
-function ts(args: string[]) { const r = spawnSync(tsExe(), args, { windowsHide: true, encoding: 'utf8', timeout: 20000 }); return { code: r.status, out: String((r.stdout || '') + (r.stderr || '')).trim() }; }
-export function remoteStatus() {
-  const r = readRemote(); let host = ''; try { host = JSON.parse(ts(['status', '--json']).out).Self.DNSName.replace(/\.$/, ''); } catch { /* tailscale not available */ }
-  const f = ts(['funnel', 'status']).out;
+// async with a short timeout: while Tailscale is still starting (after boot) its CLI can hang, and a sync call froze the whole service
+function ts(args: string[]): Promise<{ code: number | null; out: string }> {
+  return new Promise((res) => { let out = ''; const p = spawn(tsExe(), args, { windowsHide: true });
+    const t = setTimeout(() => { p.kill(); res({ code: null, out: out.trim() || 'tailscale did not answer (still starting?)' }); }, 8000);
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
+    p.on('error', (e) => { clearTimeout(t); res({ code: null, out: e.message }); }); p.on('close', (c) => { clearTimeout(t); res({ code: c, out: out.trim() }); }); });
+}
+export async function remoteStatus() {
+  const r = readRemote(); let host = ''; try { host = JSON.parse((await ts(['status', '--json'])).out).Self.DNSName.replace(/\.$/, ''); } catch { /* tailscale not available */ }
+  const f = (await ts(['funnel', 'status'])).out;
   return { enabled: !!(r.enabled && r.token), hasToken: !!r.token, rpm: r.rpm || 120, host, url: host ? 'https://' + host : '', funnelOn: new RegExp(':' + REMOTE_PORT + '\\b').test(f) && /funnel on/i.test(f) };
 }
-export function remoteSet(on: boolean): { enabled: boolean; funnel: boolean; message: string } {
+export async function remoteSet(on: boolean): Promise<{ enabled: boolean; funnel: boolean; message: string }> {
   const r = readRemote();
-  if (!on) { r.enabled = false; writeRemote(r); const f = ts(['funnel', '--https=443', 'off']); return { enabled: false, funnel: false, message: f.out.slice(0, 200) }; }
+  if (!on) { r.enabled = false; writeRemote(r); const f = await ts(['funnel', '--https=443', 'off']); return { enabled: false, funnel: false, message: f.out.slice(0, 200) }; }
   if (!r.token) r.token = newToken(); r.enabled = true; r.rpm ||= 120; writeRemote(r);
-  const f = ts(['funnel', '--bg', String(REMOTE_PORT)]), link = /https:\/\/login\.tailscale\.com\S+/.exec(f.out)?.[0];
+  const f = await ts(['funnel', '--bg', String(REMOTE_PORT)]), link = /https:\/\/login\.tailscale\.com\S+/.exec(f.out)?.[0];
   return { enabled: true, funnel: f.code === 0, message: f.code === 0 ? 'on' : link ? 'Open this link once to allow Funnel for this PC, then switch remote access on again: ' + link : f.out.slice(0, 300) || 'the Tailscale tunnel did not start' };
 }
 export function remoteRotate(): boolean { const r = readRemote(); r.token = newToken(); writeRemote(r); return true; }

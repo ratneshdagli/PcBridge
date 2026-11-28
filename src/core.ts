@@ -3,6 +3,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as net from 'net';
+import { lookup as dnsLookup } from 'dns/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { Balancer } from './balancer';
@@ -38,6 +39,7 @@ export interface Config {
   localContext: string;          // docker context to return to when leaving the remote
   syncExcludes: string[];
   keepAwake: boolean;            // hold a background ssh session so the remote WSL VM never idles off
+  directLinks?: boolean;         // forwards to the remote's localhost go straight over Tailscale (needs `tailscale serve --tcp` there); falls back to ssh -L per forward. Default off
   programs?: import('./programs').Program[];   // plain programs that can run on the remote PC
   autoUpdate?: boolean;          // update the remote's Node/uv/program libraries about once a week (default off)
   programsUpdatedAt?: number;    // last time "Update everything" ran (ms since 1970)
@@ -389,7 +391,8 @@ export async function dockerContext(): Promise<string> {
 }
 
 let lastStats: string[] = [];     // docker stats costs ~1.3 s on the remote, so the poller refreshes it only every few cycles
-export async function getStatus(r: Remote, withStats = true, ports: number[] = [], light = false): Promise<Status> {   // light = quiet hours: skip the GPU query
+/** `prev` = a recent full status that was healthy: then only TCP to the ssh port is checked and its metrics/containers/ports are reused (no ssh login). */
+export async function getStatus(r: Remote, withStats = true, ports: number[] = [], light = false, prev?: Status): Promise<Status> {   // light = quiet hours: skip the GPU query
   const [ts, tcp, ctx] = await Promise.all([tailscaleState(r), (async () => { await probeRoutes(r); return tcpProbe(effectiveHost(r), r.port); })(), dockerContext()]);
   const ri = routeInfo(r); const base = { ts: Date.now(), tailscale: ts, context: ctx, contextIsRemote: ctx === r.contextName, route: ri ? { host: ri.host, primary: ri.primary, candidates: ri.candidates } : undefined };
   if (!fs.existsSync(r.keyPath)) {   // ssh would silently fall back to a default key and hide the misconfiguration
@@ -397,6 +400,7 @@ export async function getStatus(r: Remote, withStats = true, ports: number[] = [
     return { ...base, ssh: { ok: false, latencyMs: tcp.ok ? tcp.ms : null, error: err, ...diagnoseSsh(err, ts) } };
   }
   if (!tcp.ok) { const d = diagnoseSsh(tcp.error || '', ts); return { ...base, ssh: { ok: false, latencyMs: null, error: `TCP ${r.host}:${r.port}: ${tcp.error}`, ...d } }; }
+  if (prev?.ssh.ok) return { ...prev, ...base, ssh: { ok: true, latencyMs: tcp.ms } };
   const x = await psRemote(r, `$WITHSTATS=${withStats ? '$true' : '$false'}; $LIGHT=${light ? '$true' : '$false'}; $PORTS=@(${ports.join(',')})\n` + STATUS_PS, { timeout: 20000, poll: true });
   const line = x.stdout.split('\n').find((l) => l.startsWith('__PCB__'));
   if (x.code !== 0 || !line) {
@@ -496,6 +500,8 @@ export async function useLocalDocker(c: Config): Promise<void> {
 
 // ---------- run a project on the remote ----------
 export const COMPOSE_FILES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
+/** Failover must not tip an almost-full PC over (28 Nov: commit ran out with Docker + browsers). Free RAM under 4% (or 700 MB) = do not start a local copy now. */
+export const roomForFailover = () => { const f = os.freemem(), t = os.totalmem(); return f / t >= 0.04 && f >= 700 * 1024 * 1024; };
 export const remoteName = (p: Project) => (p.name || path.basename(p.path)).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'project';
 export const findCompose = (dir: string) => COMPOSE_FILES.find((f) => fs.existsSync(path.join(dir, f)));
 
@@ -550,9 +556,11 @@ export const wakeDocker = (r: Remote) => ssh(r, 'wsl.exe -e docker info --format
 
 // ---------- port forwarding with auto-reconnect ----------
 export interface FwdState { localPort: number; state: 'starting' | 'active' | 'reconnecting' | 'stopped' | 'failed'; error?: string; restarts: number; label?: string }
-interface Fwd { proc?: ChildProcess; desired: boolean; st: FwdState; timer?: NodeJS.Timeout; attempt: number; since: number }
+interface Fwd { proc?: ChildProcess; desired: boolean; st: FwdState; timer?: NodeJS.Timeout; attempt: number; since: number; beat?: boolean; srv?: net.Server; socks?: Set<net.Socket>; hc?: NodeJS.Timeout }
 export class Forwarder {
   private m = new Map<number, Fwd>();
+  /** Set by the service from config.directLinks. Off: every forward is an ssh -L tunnel (the old behaviour). */
+  direct: () => boolean = () => false;
   list = (): FwdState[] => [...this.m.values()].map((f) => ({ ...f.st }));
   get = (id: number) => this.m.get(id)?.st;
   async start(r: Remote, f: Forward): Promise<void> {
@@ -562,13 +570,41 @@ export class Forwarder {
     if (!free) throw new Error(`Local port ${f.localPort} is already in use on this PC (another program or a local Docker container is listening). Stop it, or pick a different local port for this forward.`);
     const e: Fwd = { desired: true, attempt: 0, since: 0, st: { localPort: f.localPort, state: 'starting', restarts: 0 } };
     const args = () => sshArgs(r, ['-N', '-o', 'ExitOnForwardFailure=yes', '-L', `127.0.0.1:${f.localPort}:${f.remoteHost}:${f.remotePort}`]);
-    this.m.set(f.localPort, e); this.spawn(args, `forward ${f.localPort}->${f.remoteHost}:${f.remotePort}`, e);
+    const label = `forward ${f.localPort}->${f.remoteHost}:${f.remotePort}`;
+    this.m.set(f.localPort, e);
+    if (this.direct() && /^(127\.0\.0\.1|localhost)$/.test(f.remoteHost)) {
+      const ip = await dnsLookup(r.host).then((x) => x.address, () => '');
+      if (ip && e.desired && (await tcpProbe(ip, f.remotePort, 2000)).ok && e.desired) return this.startDirect(e, ip, f.remotePort, () => this.spawn(args, label, e));
+      log('info', `${label}: ${r.host}:${f.remotePort} is not shared over Tailscale (tailscale serve --tcp ${f.remotePort}) - using ssh`);
+    }
+    if (e.desired) this.spawn(args, label, e);
+  }
+  /**
+   * Direct link: a TCP proxy in this process, 127.0.0.1:localPort -> <tailscale ip>:remotePort. No ssh process at all.
+   * Checked every 10 s; 3 misses in a row close it (the port is free again, like a dead ssh -L) and hand over to ssh, which keeps retrying.
+   */
+  private startDirect(e: Fwd, ip: string, port: number, toSsh: () => void) {
+    const socks = new Set<net.Socket>(); e.socks = socks;
+    const srv = net.createServer((c) => {
+      const u = net.connect({ host: ip, port }); socks.add(c); socks.add(u);
+      const end = () => { c.destroy(); u.destroy(); socks.delete(c); socks.delete(u); };
+      c.on('error', end).on('close', end); u.on('error', end).on('close', end); c.pipe(u); u.pipe(c);
+    });
+    e.srv = srv; let miss = 0;
+    const fallBack = (why: string) => {
+      clearInterval(e.hc); srv.close(); socks.forEach((s) => s.destroy()); e.srv = undefined;
+      if (!e.desired) return; log('err', `direct link ${e.st.localPort} -> ${ip}:${port}: ${why} - switching to ssh`); e.st.state = 'reconnecting'; e.st.error = why; e.st.restarts++; toSsh();
+    };
+    srv.on('error', (x: any) => fallBack(x.code || x.message));
+    srv.listen(e.st.localPort, '127.0.0.1', () => { if (!e.desired) return void srv.close(); e.st.state = 'active'; e.st.error = undefined; log('info', `direct link 127.0.0.1:${e.st.localPort} -> ${ip}:${port} (Tailscale, no ssh)`); });
+    e.hc = setInterval(async () => { if ((await tcpProbe(ip, port, 3000)).ok) miss = 0; else if (++miss >= 3 && e.srv === srv) fallBack('remote port not answering'); }, 10000);
   }
   /** Keeps the remote WSL VM from idling off (which would kill every container). Id 0 in the table. */
   startKeepAwake(r: Remote, id = 0) {   // id 0 = the active PC; other PCs that run sites use -1, -2, ...
     if (this.m.get(id)?.desired) return;
     const e: Fwd = { desired: true, attempt: 0, since: 0, st: { localPort: 0, state: 'starting', restarts: 0 } };
-    this.m.set(id, e); this.spawn(() => [...sshArgs(r), 'wsl.exe -e sleep infinity'], 'keep-awake ' + r.name, e);
+    // reads a heartbeat from us and ends by itself without one. (`sleep infinity` stayed behind on the remote after every dropped link.)
+    e.beat = true; this.m.set(id, e); this.spawn(() => [...sshArgs(r), 'wsl.exe -e bash -c "while read -t 120; do :; done"'], 'keep-awake ' + r.name, e);
   }
   /** Reverse link: port `port` on THAT PC's localhost reaches port `port` on this PC (so a program moved there can call a service that lives elsewhere). `id` is a negative table key. */
   startReverse(r: Remote, port: number, id: number) {
@@ -581,7 +617,8 @@ export class Forwarder {
     if (!e.desired) return;
     const args = argsFn(); log('cmd', `$ ssh ${args.join(' ')}`);
     e.since = Date.now(); let err = '';
-    const p = spawn('ssh', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); e.proc = p;
+    const p = spawn('ssh', args, { windowsHide: true, stdio: [e.beat ? 'pipe' : 'ignore', 'ignore', 'pipe'] }); e.proc = p;
+    if (e.beat) { p.stdin!.on('error', () => 0); const hb = setInterval(() => p.stdin!.write('\n'), 30000); p.on('close', () => clearInterval(hb)); }
     p.stderr!.on('data', (d) => (err += clean(d)));
     const mark = () => { if (e.desired && e.proc === p) { e.st.state = 'active'; e.st.error = undefined; } };
     let probing = true;   // a forward is "active" only once its local port really accepts connections (keep-awake has no port: time based)
@@ -604,6 +641,7 @@ export class Forwarder {
   stop(localPort: number) {
     const e = this.m.get(localPort); if (!e) return;
     e.desired = false; clearTimeout(e.timer); killTree(e.proc?.pid); e.st.state = 'stopped';
+    clearInterval(e.hc); e.srv?.close(); e.socks?.forEach((s) => s.destroy()); e.srv = undefined;   // direct link: free the port right away (failover binds it next)
   }
   stopAll() { for (const k of this.m.keys()) this.stop(k); }
   /** For tests: kill the ssh child without marking it as user-stopped, to simulate a network drop. */
@@ -963,7 +1001,8 @@ export class Offloader {
           const ctx = await localCtx(c).catch(() => ''); const q = ctx ? await dk(['--context', ctx, 'ps', '-q', '--filter', `name=^${p.container}$`], { timeout: 10000, poll: true }) : null;
           if (q && q.code === 0 && q.stdout.trim()) { log('info', `[${p.name}] a second copy was running on this PC - stopping it (the remote one serves)`); await localStop(c, p).catch((e) => log('err', `[${p.name}] ${e.message}`)); }
         }
-        if (!healthy && p.failover && n >= 3) {
+        if (!healthy && p.failover && n >= 3 && !roomForFailover()) { if (n % 20 === 3) log('err', `[failover ${p.name}] remote unhealthy, but this PC is low on memory (${Math.round(os.freemem() / 1048576)} MB free) - not starting a local copy`); }
+        else if (!healthy && p.failover && n >= 3) {
           log('err', `[failover ${p.name}] remote unhealthy for ${n} polls (${s.ssh.ok ? 'ports down' : s.ssh.headline || 'ssh down'}) - starting on this PC`);
           await this.bringHome(p.name, 'failover').catch((e) => log('err', `[failover ${p.name}] FAILED: ${e.message}`));
         }

@@ -62,7 +62,7 @@ if (!process.env.PCB_FORCE_NEW) {
 
 function main() {
   let config: core.Config; let last: core.Status | null = null, wake: (() => void) | null = null, quitting = false, updating = false;
-  const fwd = new core.Forwarder(); let off: core.Offloader;
+  const fwd = new core.Forwarder(); fwd.direct = () => !!config.directLinks; let off: core.Offloader;
   const remote = () => config.remotes[config.activeRemote];
   const clients = new Set<http.ServerResponse>();
   const send = (ev: string, d: unknown) => { const m = `event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`; for (const c of clients) c.write(m); };
@@ -123,7 +123,10 @@ $t.Start(); $n.Icon=Dot 'grey'; [Windows.Forms.Application]::Run()`;
     let s: core.Status;
     const ports = config.projects.filter(core.isAway).flatMap((p) => p.ports || []);
     const quiet = core.inQuiet(config);   // quiet hours: the other PC is slow, so ask it for less (see core.QuietCfg)
-    try { s = await core.getStatus(remote(), quiet ? cycle++ % 10 === 0 : cycle++ % 3 === 0, ports, quiet); }
+    // full ssh status every ~30 s (every poll in quiet hours, which are 20 s apart); in between only TCP to the ssh port.
+    // Anything not fully healthy last time (ssh failed, a site port down or not yet checked) is re-checked with ssh on every poll, so 3 bad polls still mean down.
+    const n = cycle++; const full = quiet || n % 10 === 0 || !last?.ssh.ok || ports.some((p) => last!.portsUp?.[String(p)] !== true);
+    try { s = await core.getStatus(remote(), quiet ? n % 10 === 0 : true, ports, quiet, full ? undefined : last!); }
     catch (e: any) { s = { ts: Date.now(), tailscale: { state: 'unknown', detail: '' }, context: '?', contextIsRemote: false,
       ssh: { ok: false, latencyMs: null, error: 'internal error: ' + e.message, ...core.diagnoseSsh('', { state: 'unknown', detail: '' }) } }; }
     s.local = await core.localMetrics().catch(() => undefined);
@@ -146,11 +149,15 @@ $t.Start(); $n.Icon=Dot 'grey'; [Windows.Forms.Application]::Run()`;
   // a PC that runs moved containers needs its WSL kept awake too (id -1, -2, ... in the Forwarder)
   const keepOthersAwake = () => { if (!config.keepAwake) return; config.remotes.forEach((r, i) => { if (i !== config.activeRemote && config.projects.some((p) => core.isAway(p) && p.remote === r.name)) fwd.startKeepAwake(r, -(i + 1)); }); };
   // PCs other than the active one: a light ssh probe every ~9 s so sites/programs living there get failover and recovery too
-  let probeN = 0, probing = false;
+  // (TCP connect to the ssh port; a real ssh login only every 3rd probe, ~27 s, or while the last one failed)
+  let probeN = 0, probing = false; const sshBad = new Set<string>();
   async function probeOthers() {
-    if (probing || probeN++ % 3 !== 0) return; probing = true;
+    if (probing || probeN++ % 3 !== 0) return; probing = true; const real = probeN % 9 === 1;
     try { const used = new Set([...config.projects, ...(config.programs || [])].filter((p) => p.remote && p.remote !== remote().name).map((p) => p.remote!));
-      await Promise.all(config.remotes.filter((r) => used.has(r.name)).map(async (r) => { const x = await core.ssh(r, 'echo ok', { timeout: 8000, poll: true }); off.setHealth(r.name, x.code === 0, x.code === 0 ? '' : 'ssh to ' + r.name + ' failed'); })); } finally { probing = false; }
+      await Promise.all(config.remotes.filter((r) => used.has(r.name)).map(async (r) => {
+        if (real || sshBad.has(r.name)) { const x = await core.ssh(r, 'echo ok', { timeout: 8000, poll: true }); x.code === 0 ? sshBad.delete(r.name) : sshBad.add(r.name); off.setHealth(r.name, x.code === 0, x.code === 0 ? '' : 'ssh to ' + r.name + ' failed'); }
+        else { const t = await core.tcpProbe(core.effectiveHost(r), r.port, 3000); off.setHealth(r.name, t.ok, t.ok ? '' : `TCP ${r.host}:${r.port}: ${t.error}`); }
+      })); } finally { probing = false; }
   }
   // ---- API: every handler returns {ok,data}|{ok:false,error}; nothing throws into the UI ----
   const H: Record<string, (...a: any[]) => Promise<unknown> | unknown> = {};
@@ -323,7 +330,7 @@ $t.Start(); $n.Icon=Dot 'grey'; [Windows.Forms.Application]::Run()`;
   H['remote:status'] = () => keyhub.remoteStatus();
   H['remote:set'] = (on: boolean) => keyhub.remoteSet(!!on);
   H['remote:rotate'] = () => keyhub.remoteRotate();
-  H['remote:kill'] = () => { keyhub.remoteSet(false); keyhub.remoteRotate(); return true; };   // off + new token, so the old one can never be used again
+  H['remote:kill'] = async () => { await keyhub.remoteSet(false); keyhub.remoteRotate(); return true; };   // off + new token, so the old one can never be used again
   H['remote:token'] = () => keyhub.remoteToken();
   H['net:check'] = async (urls: unknown, program?: string, tries?: number) => {   // read-only: DNS + a few GETs from the other PC, to find flaky outbound internet
     const list = (Array.isArray(urls) ? urls : []).map(String);

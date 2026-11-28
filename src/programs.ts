@@ -247,7 +247,10 @@ export async function pushFiles(c: core.Config, r: core.Remote, name: string, d:
 const spec =(c: core.Config, p: Program) => Buffer.from(JSON.stringify({ name: p.name, dir: `${root(c)}\\apps\\${p.name}`, cmd: p.cmd, env: p.env || {}, log: `${root(c)}\\logs\\${p.name}.log`, runDir: `${root(c)}\\run`, nodeDir: `${root(c)}\\tools\\node`, venv: runtimeOf(p) === 'python' ? `${root(c)}\\apps\\${p.name}\\.venv\\Scripts` : '', tmp: `${root(c)}\\tmp`, npmCache: `${root(c)}\\npm-cache` })).toString('base64');
 
 export async function remoteStop(c: core.Config, r: core.Remote, p: Program): Promise<void> {
-  const x = await core.psRemote(r, ps(c, `$f="$root\\run\\${p.name}.pid"; if(Test-Path $f){ $id=[int](Get-Content $f); $ErrorActionPreference='Continue'; & taskkill /PID $id /T /F 2>&1 | Out-Null; Remove-Item $f -Force -ErrorAction SilentlyContinue }; 'ok'`), { timeout: 30000 });
+  // every supervisor of THIS program, not only the one in the pid file: a check that failed once used to leave older ones running forever
+  const x = await core.psRemote(r, ps(c, `$f="$root\\run\\${p.name}.pid"; $ErrorActionPreference='Continue'; $ids=@(); if(Test-Path $f){ $ids+=[int](Get-Content $f) }
+$ids+=@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like ('*supervisor.js" ${p.name} *') } | ForEach-Object { [int]$_.ProcessId })
+foreach($id in ($ids | Select-Object -Unique)){ & taskkill /PID $id /T /F 2>&1 | Out-Null }; Remove-Item $f -Force -ErrorAction SilentlyContinue; 'ok'`), { timeout: 30000 });
   if (x.code !== 0) throw fail('could not stop the remote copy', x);
 }
 export async function remoteStart(c: core.Config, r: core.Remote, p: Program): Promise<void> {
@@ -296,6 +299,7 @@ export async function remoteState(c: core.Config, r: core.Remote, p: Program): P
 $u=$false; try{ $t=New-Object Net.Sockets.TcpClient; $a=$t.BeginConnect('127.0.0.1',${p.port},$null,$null); $u=$a.AsyncWaitHandle.WaitOne(1500) -and $t.Connected; $t.Close() }catch{}
 $o=''; if($u){ try{ $n=@(Get-NetTCPConnection -LocalPort ${p.port} -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -in '127.0.0.1','0.0.0.0','::','::1' } | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction Stop).ProcessName }); $o=$(if($n -match '^sshd?$'){ 'sshd' } else { $n | Select-Object -First 1 }) }catch{} }
 "S=$s U=$u N=$(Test-Path "$root\\tools\\node\\node.exe") O=$o"`), { timeout: 20000, poll: true });
+  if (x.code !== 0 || !/S=(True|False)/.test(x.stdout)) throw new Error('remote state check failed');   // unknown is not "gone": restarting on a failed check stacked up supervisors
   // an ssh tunnel that squats on the port accepts connections too: that is not the program answering
   const owner = (/O=(\S*)/.exec(x.stdout) || [])[1] || '';
   return { supervisor: /S=True/.test(x.stdout), portUp: /U=True/.test(x.stdout) && !/^(sshd|ssh)$/i.test(owner), node: /N=True/.test(x.stdout), owner };
@@ -468,7 +472,8 @@ export async function watchPrograms(c: core.Config, reachable: (r: core.Remote) 
     const r = core.remoteFor(c, p.remote); const sshOk = reachable(r); if (sshOk === undefined) continue;   // not probed yet
     if (!sshOk) {
       const n = (strikes.get(p.name) || 0) + 1; strikes.set(p.name, n);
-      if (n >= 3 && p.failover !== false) { strikes.set(p.name, 0); core.log('err', `[program ${p.name}] remote unreachable for ${n} polls - starting it on this PC`); await bringProgramHome(c, r, p.name, d).catch((e) => core.log('err', `[program ${p.name}] failover failed: ${e.message}`)); }
+      if (n >= 3 && p.failover !== false && !core.roomForFailover()) { if (n % 20 === 3) core.log('err', `[program ${p.name}] remote unreachable, but this PC is low on memory - not starting it here`); }
+      else if (n >= 3 && p.failover !== false) { strikes.set(p.name, 0); core.log('err', `[program ${p.name}] remote unreachable for ${n} polls - starting it on this PC`); await bringProgramHome(c, r, p.name, d).catch((e) => core.log('err', `[program ${p.name}] failover failed: ${e.message}`)); }
       continue;
     }
     strikes.set(p.name, 0);
