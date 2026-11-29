@@ -37,11 +37,15 @@ fs.mkdirSync(dataDir, { recursive: true });
 
 // ---- single instance: a second launch just opens another window on the running service ----
 async function existing(): Promise<{ port: number; token: string } | null> {
-  try {
-    const s = JSON.parse(fs.readFileSync(svcFile, 'utf8'));
-    const r = await fetch(`http://127.0.0.1:${s.port}/ping`, { signal: AbortSignal.timeout(1500) });
-    return r.ok && (await r.text()) === 'pc-bridge' ? s : null;
-  } catch { return null; }
+  let s: { port: number; token: string; pid?: number };
+  try { s = JSON.parse(fs.readFileSync(svcFile, 'utf8')); } catch { return null; }
+  const alive = () => { try { return !!s.pid && process.kill(s.pid, 0); } catch { return false; } };
+  // A busy instance can miss one short ping; while its process is alive keep asking, so the watchdog never starts a twin.
+  for (let i = 0; i < 6; i++) {
+    try { const r = await fetch(`http://127.0.0.1:${s.port}/ping`, { signal: AbortSignal.timeout(5000) }); if (r.ok && (await r.text()) === 'pc-bridge') return s; } catch { /* retry below */ }
+    if (!alive()) return null;
+  }
+  return null;
 }
 
 // ---- UI window: Edge/Chrome in --app mode (chromeless). Prefer the browser already running so no new browser process is started. ----
