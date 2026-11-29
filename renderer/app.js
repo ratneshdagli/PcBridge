@@ -368,7 +368,7 @@ V.crawler = (p) => {
   function paint(s) {
     body.replaceChildren(el('div', { class: 'row' }, mark(s.up ? 'ok' : 'bad', s.up ? 'Crawler running on port ' + s.port : 'Crawler is not running (nothing answers on port ' + s.port + ')'),
       btn('Copy as prompt', async () => { const r = await call('crawler:prompt'); if (r) await copyText(r.data); }, '', { title: 'Copies a short brief so any AI session can use the crawler' })));
-    if (!s.up) { body.append(el('div', { class: 'empty' }, 'Start the crawler from its own folder (D:\\All in one website). This tab fills in by itself as soon as it answers.')); return; }
+    if (!s.up) { body.append(el('div', { class: 'empty' }, 'Start the crawler from its own folder. This tab fills in by itself as soon as it answers.')); return; }
     const down = s.layers.filter((l) => !l.up);
     body.append(section('Layers', el('span', { class: 'muted' }, `${s.layers.length - down.length} of ${s.layers.length} up · ${s.sessions} saved logins · ${s.schedules} schedules`)),
       el('div', { class: 'row' }, s.layers.map((l) => mark(l.up ? 'ok' : 'unk', l.name))));
