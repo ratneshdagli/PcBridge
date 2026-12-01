@@ -580,6 +580,8 @@ window.api.on('status', (s) => onStatus(s));
 window.api.on('fwd', (f) => { const ch = JSON.stringify(f) !== JSON.stringify(fwdState); fwdState = f; if (ch && fwdPaint) fwdPaint(); });
 window.api.on('log', (e) => { logLines.push(e); if (logLines.length > 3000) logLines.splice(0, 500); if (logAppend) logAppend(e); });
 window.api.on('projects', (list) => { if (!cfg) return; cfg.projects = list; if (cur === 'sites') show('sites'); toast('A site moved (see Log)'); });
+// The event stream pauses while the window is hidden (api.js); when it is shown again, catch up once instead of replaying.
+document.addEventListener('visibilitychange', async () => { if (!document.hidden && cfg) { await reloadCfg(); show(cur); } });
 setInterval(paintRail, 5000);
 setInterval(async () => { const r = await window.api.call('app:stats'); if (r.ok) $('#bar-mem').textContent = 'service ' + r.data.rssMB + ' MB'; }, 10000);
 document.addEventListener('keydown', (e) => { if (e.key === '/' && cur === 'ports' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) { e.preventDefault(); document.querySelector('#v-ports input')?.focus(); } });

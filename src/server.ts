@@ -69,7 +69,7 @@ function main() {
   const fwd = new core.Forwarder(); fwd.direct = () => !!config.directLinks; let off: core.Offloader;
   const remote = () => config.remotes[config.activeRemote];
   const clients = new Set<http.ServerResponse>();
-  const send = (ev: string, d: unknown) => { const m = `event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`; for (const c of clients) c.write(m); };
+  const send = (ev: string, d: unknown) => { const m = `event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`; for (const c of clients) if (c.writableLength < 256 * 1024) c.write(m); };   // a window that stopped reading (frozen) gets no backlog
   const l = core.loadConfig(cfgFile); config = l.config; if (l.warning) core.log('err', l.warning);
   off = new core.Offloader(() => config, () => { core.saveConfig(cfgFile, config); send('projects', config.projects); }, fwd);
   core.onLog((e) => send('log', e));
