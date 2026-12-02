@@ -677,6 +677,7 @@ export function openShell(r: Remote): Promise<string> {
   })();
 }
 
+const SITE_FAILOVER_POLLS = 12;   // ~5 min of a dead remote before a site starts here: a reboot of the other PC takes ~4 min and must not start Docker Desktop on this PC
 // ---------- offload a live site to the remote, with automatic failback ----------
 import { createGzip } from 'zlib';
 const IMG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/:@-]*$/;
@@ -1001,8 +1002,8 @@ export class Offloader {
           const ctx = await localCtx(c).catch(() => ''); const q = ctx ? await dk(['--context', ctx, 'ps', '-q', '--filter', `name=^${p.container}$`], { timeout: 10000, poll: true }) : null;
           if (q && q.code === 0 && q.stdout.trim()) { log('info', `[${p.name}] a second copy was running on this PC - stopping it (the remote one serves)`); await localStop(c, p).catch((e) => log('err', `[${p.name}] ${e.message}`)); }
         }
-        if (!healthy && p.failover && n >= 3 && !roomForFailover()) { if (n % 20 === 3) log('err', `[failover ${p.name}] remote unhealthy, but this PC is low on memory (${Math.round(os.freemem() / 1048576)} MB free) - not starting a local copy`); }
-        else if (!healthy && p.failover && n >= 3) {
+        if (!healthy && p.failover && n >= SITE_FAILOVER_POLLS && !roomForFailover()) { if (n % 20 === SITE_FAILOVER_POLLS) log('err', `[failover ${p.name}] remote unhealthy, but this PC is low on memory (${Math.round(os.freemem() / 1048576)} MB free) - not starting a local copy`); }
+        else if (!healthy && p.failover && n >= SITE_FAILOVER_POLLS) {
           log('err', `[failover ${p.name}] remote unhealthy for ${n} polls (${s.ssh.ok ? 'ports down' : s.ssh.headline || 'ssh down'}) - starting on this PC`);
           await this.bringHome(p.name, 'failover').catch((e) => log('err', `[failover ${p.name}] FAILED: ${e.message}`));
         }

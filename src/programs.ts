@@ -465,7 +465,7 @@ $j=(& "$root\\tools\\node\\npm.cmd" outdated --json 2>$null | Out-String); if($j
   return rows;
 }
 
-const FAILOVER_POLLS = 6;   // ~2 min of a dead remote before a program starts here (a restart of PC Bridge itself used to trigger it while the links were still coming up)
+const FAILOVER_POLLS = 12;   // ~5 min of a dead remote before a program starts here (a reboot of the other PC takes ~4 min)
 const healthy = new Map<string, number>();
 const strikes = new Map<string, number>(); const polls = new Map<string, number>();
 /** Called on every status poll. Remote reachable: keep the forward up and re-start a supervisor that vanished (remote reboot). Remote dead for 3 polls: run it on this PC (failover). */
