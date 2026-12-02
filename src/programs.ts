@@ -25,6 +25,7 @@ export interface Program {
   pullExcludes?: string[];              // folders (relative to the program's folder, e.g. "data") that "bring home", Quit and failover do NOT copy back from the other PC; pushing them still works
   requireFast?: boolean;                // the copy must go over the home network: refuse up front (nothing is copied) instead of crawling through Tailscale
   pages?: string[];                     // extra pages to open on its port, as paths (e.g. "/docs/try.html"); shown as clickable links
+  failedOver?: boolean;                 // it came home because the remote was unreachable: it moves back by itself once the remote has been healthy for a while
   stopped?: boolean;                    // kept registered (files stay on the PC) but deliberately not running: no restart, no failover, Quit does not bring it home, a push does not start it
   synced?: number;                      // ms timestamp of the last full copy or push to the other PC: "push" without a file list sends what changed after it
 }
@@ -369,14 +370,14 @@ exit $c`), { timeout: 900000, stream: true });
 }
 
 /** Back to this PC: stop the forward and the remote copy, start the program here from its folder. */
-export async function bringProgramHome(c: core.Config, r: core.Remote, name: string, d: ProgramDeps): Promise<string> {
+export async function bringProgramHome(c: core.Config, r: core.Remote, name: string, d: ProgramDeps, viaFailover = false): Promise<string> {
   const p = (c.programs || []).find((x) => x.name === name); if (!p) throw new Error(`Unknown program "${name}"`);
   d.fwd.stop(p.port);
   await copyBack(c, r, p).then(() => core.log('info', `[program ${name}] files the program changed on the remote were copied back (newer files only)`), (e) => core.log('err', `[program ${name}] could not copy files back: ${e.message}`));
   await remoteStop(c, r, p).catch((e) => core.log('err', `[program ${name}] remote stop: ${e.message}`));
   for (let i = 0; i < 20 && !(await core.portFree(p.port)); i++) await new Promise((res) => setTimeout(res, 400));
   const child = spawn('cmd.exe', ['/d', '/s', '/c', `"${p.cmd}"`], { cwd: p.dir, env: { ...process.env, ...(p.env || {}) }, detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true });
-  child.on('error', (e) => core.log('err', `[program ${name}] could not start here: ${e.message}`)); child.unref(); p.mode = 'local'; d.save(); core.log('info', `[program ${name}] started on this PC: ${p.cmd}`);
+  child.on('error', (e) => core.log('err', `[program ${name}] could not start here: ${e.message}`)); child.unref(); p.mode = 'local'; p.failedOver = viaFailover; d.save(); core.log('info', `[program ${name}] started on this PC: ${p.cmd}`);
   return `${name} runs on this PC again`;
 }
 
@@ -464,16 +465,24 @@ $j=(& "$root\\tools\\node\\npm.cmd" outdated --json 2>$null | Out-String); if($j
   return rows;
 }
 
+const FAILOVER_POLLS = 6;   // ~2 min of a dead remote before a program starts here (a restart of PC Bridge itself used to trigger it while the links were still coming up)
+const healthy = new Map<string, number>();
 const strikes = new Map<string, number>(); const polls = new Map<string, number>();
 /** Called on every status poll. Remote reachable: keep the forward up and re-start a supervisor that vanished (remote reboot). Remote dead for 3 polls: run it on this PC (failover). */
 export async function watchPrograms(c: core.Config, reachable: (r: core.Remote) => boolean | undefined, d: ProgramDeps): Promise<void> {
   for (const p of c.programs || []) {
+    // came home by failover: go back to the remote after it has been reachable for ~1.5 min (a stale copy there is stopped by the move)
+    if (p.mode === 'local' && p.failedOver && !p.stopped && p.remote) {
+      const r0 = core.remoteFor(c, p.remote); const ok = reachable(r0); const h = ok ? (healthy.get(p.name) || 0) + 1 : 0; healthy.set(p.name, h);
+      if (h >= 5) { healthy.set(p.name, -20); core.log('info', `[program ${p.name}] remote is healthy again - moving it back`); await moveProgram(c, r0, p.name, d, (await d.localPidOnPort(p.port)) ?? undefined).then(() => { p.failedOver = false; d.save(); }, (e) => core.log('err', `[program ${p.name}] failback failed: ${e.message}`)); }
+      continue;
+    }
     if (p.mode !== 'remote' || p.stopped) continue;
     const r = core.remoteFor(c, p.remote); const sshOk = reachable(r); if (sshOk === undefined) continue;   // not probed yet
     if (!sshOk) {
       const n = (strikes.get(p.name) || 0) + 1; strikes.set(p.name, n);
-      if (n >= 3 && p.failover !== false && !core.roomForFailover()) { if (n % 20 === 3) core.log('err', `[program ${p.name}] remote unreachable, but this PC is low on memory - not starting it here`); }
-      else if (n >= 3 && p.failover !== false) { strikes.set(p.name, 0); core.log('err', `[program ${p.name}] remote unreachable for ${n} polls - starting it on this PC`); await bringProgramHome(c, r, p.name, d).catch((e) => core.log('err', `[program ${p.name}] failover failed: ${e.message}`)); }
+      if (n >= FAILOVER_POLLS && p.failover !== false && !core.roomForFailover()) { if (n % 20 === FAILOVER_POLLS) core.log('err', `[program ${p.name}] remote unreachable, but this PC is low on memory - not starting it here`); }
+      else if (n >= FAILOVER_POLLS && p.failover !== false) { strikes.set(p.name, 0); core.log('err', `[program ${p.name}] remote unreachable for ${n} polls - starting it on this PC`); await bringProgramHome(c, r, p.name, d, true).catch((e) => core.log('err', `[program ${p.name}] failover failed: ${e.message}`)); }
       continue;
     }
     strikes.set(p.name, 0);
