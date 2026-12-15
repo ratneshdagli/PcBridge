@@ -34,14 +34,14 @@ function buildRail() {
   for (const [id, label] of VIEWS) nav.append(el('button', { type: 'button', data: { v: id }, onclick: () => show(id), title: NAV_TIP[id] || label }, icon(ICON_OF[id]), el('span', {}, label)));
 }
 function paintRail() {
-  const q = cfg?.quiet, lim = q?.enabled ? ((q.pollSec || 20) * 2 + 10) * 1000 : 15000;   // quiet hours poll slower, so wait longer before calling the data old
+  const q = cfg?.quiet, lim = q?.enabled ? ((q.pollSec || 20) * 2 + 10) * 1000 : 45000;   // quiet hours poll slower, so wait longer before calling the data old; 45 s because a busy PC delays a poll by 15 s or more
   const s = status; const stale = s && Date.now() - s.ts > lim; const ok = online() && !stale;
   $('#link-state').replaceChildren(mark(!s ? 'unk' : stale ? 'warn' : ok ? 'ok' : 'bad', !s ? 'CHECKING' : stale ? 'STALE' : ok ? 'OK' : 'DOWN'));
   $('#link-lat').textContent = s?.ssh?.latencyMs != null ? s.ssh.latencyMs + ' ms' : '';
   $('#link-names').textContent = 'THIS -- ' + (cfg ? remote().name.toLowerCase() : 'remote');
   $('#bar-upd').textContent = s ? 'updated ' + new Date(s.ts).toLocaleTimeString() : 'waiting for first poll';
   $('#bar-poll').textContent = s?.route && !s.route.primary ? 'via backup address ' + s.route.host : '';
-  document.title = (ok ? '' : '(down) ') + 'PC Bridge';
+  document.title = (s && !online() ? '(down) ' : '') + 'PC Bridge';   // late data (STALE) is not "down"
 }
 $('#bar-test').onclick = (e) => act(e.currentTarget, async () => {
   const p = $('#testpanel'); p.classList.remove('hidden');
